@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SilentCut — auto-trim demo videos</title>
+<style>
+  :root { --teal:#0b5d63; --ink:#13202a; --ember:#E54D2E; --cream:#FAF7F2; }
+  * { box-sizing: border-box; }
+  body {
+    margin:0; min-height:100vh; font-family: "Comic Sans MS", "Comic Sans", system-ui, sans-serif;
+    background: radial-gradient(circle at 50% -10%, #1b8f99 0%, var(--teal) 45%, #063a40 100%);
+    color: #fff; display:flex; flex-direction:column; align-items:center;
+    padding: 32px 16px 64px;
+  }
+  h1 { font-size: clamp(28px, 6vw, 48px); margin: 8px 0 0; text-shadow: 0 3px 0 rgba(0,0,0,.25); }
+  .sub { opacity:.9; margin: 6px 0 24px; font-size: 15px; max-width: 640px; text-align:center; }
+  .card {
+    background: rgba(255,255,255,.08); border: 2px solid rgba(255,255,255,.25);
+    border-radius: 18px; padding: 24px; width: 100%; max-width: 640px;
+    backdrop-filter: blur(4px); box-shadow: 0 18px 50px rgba(0,0,0,.35);
+  }
+  #drop {
+    border: 3px dashed rgba(255,255,255,.5); border-radius: 14px; padding: 38px 20px;
+    text-align:center; cursor:pointer; transition: .15s; font-size: 18px;
+  }
+  #drop.over { border-color:#fff; background: rgba(255,255,255,.12); transform: scale(1.01); }
+  #drop b { color:#ffe08a; }
+  .file { margin-top: 14px; font-size: 15px; opacity:.95; word-break: break-all; }
+  button {
+    font-family: inherit; font-size: 18px; font-weight: bold; cursor: pointer;
+    background: var(--ember); color:#fff; border:0; border-radius: 12px;
+    padding: 14px 26px; margin-top: 18px; width:100%;
+    box-shadow: 0 6px 0 #a8331c; transition: .1s;
+  }
+  button:active { transform: translateY(3px); box-shadow: 0 3px 0 #a8331c; }
+  button:disabled { background:#6b7d80; box-shadow:0 6px 0 #475356; cursor: not-allowed; }
+  .bar { height: 14px; border-radius: 8px; background: rgba(0,0,0,.3); margin-top:16px; overflow:hidden; display:none; }
+  .bar > div { height:100%; width:0%; background: linear-gradient(90deg,#ffd166,#ffb703); transition: width .2s; }
+  .status { margin-top: 12px; min-height: 22px; font-size: 15px; text-align:center; }
+  details { margin-top: 16px; font-size: 14px; }
+  summary { cursor:pointer; opacity:.85; }
+  .row { display:flex; gap:10px; align-items:center; margin-top:10px; }
+  .row label { flex:1; }
+  .row input { width: 90px; font-family: inherit; padding:6px 8px; border-radius:8px; border:0; }
+  #log { margin-top:12px; max-height:120px; overflow:auto; font-family: ui-monospace, monospace;
+         font-size: 11px; background: rgba(0,0,0,.35); padding:8px; border-radius:8px; display:none; white-space:pre-wrap; }
+  a.dl { display:none; text-align:center; margin-top:18px; }
+  a.dl button { background:#2a9d3f; box-shadow:0 6px 0 #1c6e2b; }
+  .foot { margin-top: 22px; font-size: 12px; opacity:.7; text-align:center; max-width:560px; }
+</style>
+</head>
+<body>
+  <h1>🧽 SilentCut</h1>
+  <div class="sub">Drop in a demo video. It finds the long silent waits, cuts them out,
+  and drops in the SpongeBob "time card" in their place. Everything happens on your computer —
+  nothing gets uploaded.</div>
+
+  <div class="card">
+    <div id="drop">
+      <div>📼 <b>Click here</b> or drag a video in</div>
+      <div class="file" id="fileName"></div>
+    </div>
+
+    <button id="go" disabled>Pick a video first</button>
+
+    <div class="bar" id="bar"><div id="barFill"></div></div>
+    <div class="status" id="status"></div>
+    <div id="log"></div>
+
+    <a class="dl" id="dl"><button>⬇️ Download trimmed video</button></a>
+
+    <details>
+      <summary>Tweak settings (optional)</summary>
+      <div class="row"><label>Only cut silences longer than (sec)</label><input id="min" type="number" step="1" value="15"></div>
+      <div class="row"><label>Wait after you stop talking, then cut (sec)</label><input id="padStart" type="number" step="0.5" value="2.5"></div>
+      <div class="row"><label>Resume this long before you talk again (sec)</label><input id="padEnd" type="number" step="0.5" value="2"></div>
+      <div class="row"><label>Merge gaps split by a blip shorter than (sec)</label><input id="bridge" type="number" step="0.5" value="1"></div>
+      <div class="row"><label>Silence loudness floor (dB, more negative = stricter)</label><input id="noise" type="number" step="1" value="-30"></div>
+    </details>
+  </div>
+
+  <div class="foot">
+    First run downloads the video engine (~30&nbsp;MB) so it needs internet that once.
+    Works best in Chrome. Big/long 1080p videos can take a few minutes and a lot of memory —
+    if it stalls or errors out, try a shorter clip.
+  </div>
+
+<script src="https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js"></script>
+<script src="https://unpkg.com/@ffmpeg/util@0.12.1/dist/umd/index.js"></script>
+<script>
+const { FFmpeg } = FFmpegWASM;
+const { fetchFile, toBlobURL } = FFmpegUtil;
+
+const CARD_DATA_URI = "data:video/mp4;base64,__CARD_B64__";
+
+const $ = id => document.getElementById(id);
+const drop = $('drop'), go = $('go'), status = $('status'), bar = $('bar'),
+      barFill = $('barFill'), logEl = $('log'), dl = $('dl'), fileName = $('fileName');
+let chosen = null, ffmpeg = null;
+
+// ---- file picking ----
+const fileInput = document.createElement('input');
+fileInput.type = 'file'; fileInput.accept = 'video/*'; fileInput.style.display = 'none';
+document.body.appendChild(fileInput);
+drop.onclick = () => fileInput.click();
+fileInput.onchange = () => { if (fileInput.files[0]) setFile(fileInput.files[0]); };
+['dragover','dragenter'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', ev => { const f = ev.dataTransfer.files[0]; if (f) setFile(f); });
+
+function setFile(f) {
+  chosen = f;
+  fileName.textContent = f.name;
+  go.disabled = false; go.textContent = '✂️  Trim it!';
+  dl.style.display = 'none';
+}
+
+// ---- helpers (same logic as the python tool) ----
+function parseSilences(log, duration) {
+  const starts = [...log.matchAll(/silence_start:\s*([\d.]+)/g)].map(m => +m[1]);
+  const ends   = [...log.matchAll(/silence_end:\s*([\d.]+)/g)].map(m => +m[1]);
+  return starts.map((s, i) => [s, i < ends.length ? ends[i] : duration]);
+}
+function bridgeAndFilter(sil, bridge, minLen) {
+  if (!sil.length) return [];
+  const merged = [ [...sil[0]] ];
+  for (let i = 1; i < sil.length; i++) {
+    const [s, e] = sil[i];
+    if (s - merged[merged.length-1][1] < bridge) merged[merged.length-1][1] = e;
+    else merged.push([s, e]);
+  }
+  return merged.filter(([s, e]) => e - s >= minLen);
+}
+function buildPlan(duration, silences, padStart, padEnd) {
+  const plan = []; let cursor = 0;
+  for (const [s, e] of silences) {
+    const keepEnd = Math.min(Math.max(cursor, s + padStart), duration);
+    if (keepEnd - cursor > 0.05) plan.push(['keep', cursor, keepEnd]);
+    plan.push(['card']);
+    cursor = Math.max(keepEnd, e - padEnd);
+  }
+  if (duration - cursor > 0.05) plan.push(['keep', cursor, duration]);
+  return plan;
+}
+function buildGraph(plan, w, h, fps) {
+  const ASR = 48000;
+  const ncards = plan.filter(p => p[0] === 'card').length;
+  const parts = [];
+  if (ncards > 0) {
+    parts.push(`[1:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p,split=${ncards}` + Array.from({length:ncards},(_,i)=>`[cv${i}]`).join(''));
+    parts.push(`[1:a]aresample=${ASR},aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=${ncards}` + Array.from({length:ncards},(_,i)=>`[ca${i}]`).join(''));
+  }
+  const concat = []; let ki = 0, ci = 0;
+  for (const item of plan) {
+    if (item[0] === 'keep') {
+      const [, s, e] = item;
+      parts.push(`[0:v]trim=start=${s.toFixed(3)}:end=${e.toFixed(3)},setpts=PTS-STARTPTS,scale=${w}:${h},setsar=1,fps=${fps},format=yuv420p[vk${ki}]`);
+      parts.push(`[0:a]atrim=start=${s.toFixed(3)}:end=${e.toFixed(3)},asetpts=PTS-STARTPTS,aresample=${ASR},aformat=sample_fmts=fltp:channel_layouts=stereo[ak${ki}]`);
+      concat.push(`[vk${ki}][ak${ki}]`); ki++;
+    } else { concat.push(`[cv${ci}][ca${ci}]`); ci++; }
+  }
+  parts.push(concat.join('') + `concat=n=${concat.length}:v=1:a=1[vout][aout]`);
+  return parts.join(';');
+}
+function videoMeta(file) {
+  return new Promise((res, rej) => {
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    v.onloadedmetadata = () => res({ duration: v.duration, w: v.videoWidth, h: v.videoHeight });
+    v.onerror = () => rej(new Error('Could not read that video file.'));
+    v.src = URL.createObjectURL(file);
+  });
+}
+
+// ---- engine ----
+async function loadEngine() {
+  if (ffmpeg) return ffmpeg;
+  status.textContent = 'Downloading video engine (one time)…';
+  ffmpeg = new FFmpeg();
+  const core = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd';
+  const worker = 'https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd';
+  await ffmpeg.load({
+    classWorkerURL: await toBlobURL(`${worker}/814.ffmpeg.js`, 'text/javascript'),
+    coreURL: await toBlobURL(`${core}/ffmpeg-core.js`, 'text/javascript'),
+    wasmURL: await toBlobURL(`${core}/ffmpeg-core.wasm`, 'application/wasm'),
+  });
+  return ffmpeg;
+}
+
+go.onclick = async () => {
+  if (!chosen) return;
+  go.disabled = true; dl.style.display = 'none';
+  logEl.style.display = 'block'; logEl.textContent = ''; bar.style.display = 'block'; barFill.style.width = '0%';
+  const logBuf = [];
+  try {
+    const min = +$('min').value, padStart = +$('padStart').value, padEnd = +$('padEnd').value,
+          bridge = +$('bridge').value, noise = +$('noise').value;
+
+    const meta = await videoMeta(chosen);
+    const ff = await loadEngine();
+    ff.on('log', ({ message }) => {
+      logBuf.push(message);
+      logEl.textContent = logBuf.slice(-12).join('\n'); logEl.scrollTop = logEl.scrollHeight;
+    });
+
+    status.textContent = 'Loading your video…';
+    await ff.writeFile('in.mp4', await fetchFile(chosen));
+    await ff.writeFile('card.mp4', await fetchFile(CARD_DATA_URI));
+
+    status.textContent = 'Listening for silent stretches…';
+    logBuf.length = 0;
+    await ff.exec(['-i','in.mp4','-af',`silencedetect=noise=${noise}dB:d=1`,'-f','null','nul']);
+    const analysis = logBuf.join('\n');
+    const fpsMatch = analysis.match(/,\s*([\d.]+)\s*fps/);
+    const fps = fpsMatch ? fpsMatch[1] : '30';
+
+    const silences = bridgeAndFilter(parseSilences(analysis, meta.duration), bridge, min);
+    if (!silences.length) {
+      status.textContent = `No silent stretches longer than ${min}s found — nothing to cut!`;
+      bar.style.display = 'none'; go.disabled = false; return;
+    }
+    const plan = buildPlan(meta.duration, silences, padStart, padEnd);
+    const graph = buildGraph(plan, meta.w, meta.h, fps);
+
+    status.textContent = `Cutting ${silences.length} wait(s) and splicing the card… (this is the slow part)`;
+    ff.on('progress', ({ progress }) => {
+      const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+      barFill.style.width = pct + '%';
+    });
+    logBuf.length = 0;
+    await ff.exec([
+      '-i','in.mp4','-i','card.mp4','-filter_complex',graph,
+      '-map','[vout]','-map','[aout]',
+      '-c:v','libx264','-preset','ultrafast','-crf','20','-pix_fmt','yuv420p',
+      '-c:a','aac','-b:a','160k','-movflags','+faststart','out.mp4'
+    ]);
+
+    const data = await ff.readFile('out.mp4');
+    const url = URL.createObjectURL(new Blob([data.buffer], { type: 'video/mp4' }));
+    const base = chosen.name.replace(/\.[^.]+$/, '');
+    dl.href = url; dl.download = `${base}_cut.mp4`; dl.style.display = 'block';
+    barFill.style.width = '100%';
+    status.textContent = `Done! Cut ${silences.length} silent wait(s). Click below to save it.`;
+  } catch (err) {
+    status.textContent = '⚠️ ' + (err && err.message ? err.message : err);
+    logEl.style.display = 'block';
+  } finally {
+    go.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
